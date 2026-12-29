@@ -6,8 +6,8 @@
 # One ssh invocation does the whole job:
 #   * the PFX is built locally, base64'd, and embedded as a string literal
 #     inside a generated PowerShell script;
-#   * the script is piped to `powershell.exe -Command -` over ssh. No scp,
-#     no temp files on the Windows host.
+#   * the script is piped to `powershell.exe -Command -` over ssh. No scp.
+#     Opt-in RDS deployment uses a temporary PFX on the Windows host.
 #
 # First run:
 #   export DEPLOY_WIN_RDP_HOST=winserver.example.com
@@ -20,6 +20,8 @@
 #   DEPLOY_WIN_RDP_SSH_OPTS    optional   extra ssh options, e.g.
 #   									  "-i /root/.ssh/win_id_ed25519 -o StrictHostKeyChecking=yes"
 #   DEPLOY_WIN_RDP_LISTENER    optional   RDP listener name, default RDP-Tcp
+#   DEPLOY_WIN_RDP_BROKER      optional   Connection Broker FQDN; update all four certificates on a local RDS broker
+#   DEPLOY_WIN_RDP_WEBCLIENT   optional   "1" to update the local RD Web Client (requires BROKER; RD Web must be on this host)
 #   DEPLOY_WIN_RDP_RESTART     optional   "1" to restart TermService after install.
 #   									  Active RDP sessions will drop!
 
@@ -48,11 +50,24 @@ windows_rdp_deploy() {
   _getdeployconf DEPLOY_WIN_RDP_SSH_OPTS
   _getdeployconf DEPLOY_WIN_RDP_LISTENER
   _getdeployconf DEPLOY_WIN_RDP_RESTART
+  _getdeployconf DEPLOY_WIN_RDP_BROKER
+  _getdeployconf DEPLOY_WIN_RDP_WEBCLIENT
 
   if [ -z "$DEPLOY_WIN_RDP_HOST" ]; then
     _err "DEPLOY_WIN_RDP_HOST must be set."
     return 1
   fi
+
+  if [ "$DEPLOY_WIN_RDP_WEBCLIENT" = "1" ] && [ -z "$DEPLOY_WIN_RDP_BROKER" ]; then
+    _err "DEPLOY_WIN_RDP_WEBCLIENT requires DEPLOY_WIN_RDP_BROKER."
+    return 1
+  fi
+  case "$DEPLOY_WIN_RDP_BROKER" in
+    *[!a-zA-Z0-9.-]*)
+      _err "DEPLOY_WIN_RDP_BROKER must be a DNS hostname."
+      return 1
+      ;;
+  esac
 
   _savedeployconf DEPLOY_WIN_RDP_HOST "$DEPLOY_WIN_RDP_HOST"
   [ -n "$DEPLOY_WIN_RDP_USER" ] && _savedeployconf DEPLOY_WIN_RDP_USER "$DEPLOY_WIN_RDP_USER"
@@ -60,6 +75,8 @@ windows_rdp_deploy() {
   [ -n "$DEPLOY_WIN_RDP_SSH_OPTS" ] && _savedeployconf DEPLOY_WIN_RDP_SSH_OPTS "$DEPLOY_WIN_RDP_SSH_OPTS"
   [ -n "$DEPLOY_WIN_RDP_LISTENER" ] && _savedeployconf DEPLOY_WIN_RDP_LISTENER "$DEPLOY_WIN_RDP_LISTENER"
   [ -n "$DEPLOY_WIN_RDP_RESTART" ] && _savedeployconf DEPLOY_WIN_RDP_RESTART "$DEPLOY_WIN_RDP_RESTART"
+  [ -n "$DEPLOY_WIN_RDP_BROKER" ] && _savedeployconf DEPLOY_WIN_RDP_BROKER "$DEPLOY_WIN_RDP_BROKER"
+  [ -n "$DEPLOY_WIN_RDP_WEBCLIENT" ] && _savedeployconf DEPLOY_WIN_RDP_WEBCLIENT "$DEPLOY_WIN_RDP_WEBCLIENT"
 
   _port="${DEPLOY_WIN_RDP_PORT:-22}"
   _listener="${DEPLOY_WIN_RDP_LISTENER:-RDP-Tcp}"
@@ -68,7 +85,10 @@ windows_rdp_deploy() {
   else
     _target="$DEPLOY_WIN_RDP_HOST"
   fi
-  _pfx_pass="acme"
+  if ! _pfx_pass="$(_openssl rand -hex 24)" || [ -z "$_pfx_pass" ]; then
+    _err "Failed to generate PFX password."
+    return 1
+  fi
 
   # ---- build thumbprint + PFX locally ------------------------------------
   _thumb="$(_fingerprint "$_ccert" 'sha1')"
@@ -93,6 +113,45 @@ windows_rdp_deploy() {
     _restart_ps='Restart-Service -Name TermService -Force'
   else
     _restart_ps='# New RdP connections will pick up the new cert automatically.'
+  fi
+
+  _rds_ps=""
+  if [ -n "$DEPLOY_WIN_RDP_BROKER" ]; then
+    _rds_ps=$(
+      cat <<RDSPS
+Import-Module RemoteDesktop
+\$pfxPath = Join-Path \$env:TEMP ("acme-rds-" + [Guid]::NewGuid().ToString() + ".pfx")
+try {
+    [IO.File]::WriteAllBytes(\$pfxPath, \$pfxBytes)
+    \$password = ConvertTo-SecureString '${_pfx_pass}' -AsPlainText -Force
+    foreach (\$role in @('RDGateway', 'RDWebAccess', 'RDRedirector', 'RDPublishing')) {
+        Set-RDCertificate -ConnectionBroker '${DEPLOY_WIN_RDP_BROKER}' -Role \$role -ImportPath \$pfxPath -Password \$password -Force
+        \$assigned = Get-RDCertificate -ConnectionBroker '${DEPLOY_WIN_RDP_BROKER}' -Role \$role
+        if (\$assigned.Thumbprint -ne '${_thumb}') { throw "RDS role \$role did not acquire the renewed certificate." }
+    }
+} finally {
+    if (Test-Path -LiteralPath \$pfxPath) { Remove-Item -LiteralPath \$pfxPath -Force }
+}
+RDSPS
+    )
+  fi
+
+  _webclient_ps=""
+  if [ "$DEPLOY_WIN_RDP_WEBCLIENT" = "1" ]; then
+    _webclient_ps=$(
+      cat <<WEBPS
+Import-Module RDWebClientManagement
+\$cerPath = Join-Path \$env:TEMP ("acme-rdweb-" + [Guid]::NewGuid().ToString() + ".cer")
+try {
+    \$cert = Get-Item ('Cert:\LocalMachine\My\' + '${_thumb}')
+    Export-Certificate -Cert \$cert -FilePath \$cerPath | Out-Null
+    Import-RDWebClientBrokerCert \$cerPath
+    Publish-RDWebClientPackage -Type Production -Latest
+} finally {
+    if (Test-Path -LiteralPath \$cerPath) { Remove-Item -LiteralPath \$cerPath -Force }
+}
+WEBPS
+    )
   fi
 
   # Escape every literal `$` with `\$` so the shell does not expand it.
@@ -129,15 +188,19 @@ windows_rdp_deploy() {
 \$store.Close()
 Write-Host "Installed certs into LocalMachine\\My"
 
+${_rds_ps}
+
 \$ts = Get-CimInstance -Namespace root/cimv2/terminalservices -ClassName Win32_TSGeneralSetting -Filter "TerminalName='${_listener}'"
 if (-not \$ts) { throw "Listener '${_listener}' not found." }
 Set-CimInstance -InputObject \$ts -Property @{SSLCertificateSHA1Hash="${_thumb}"}
 Write-Host "Listener ${_listener} now uses ${_thumb}"
 
+${_webclient_ps}
+
 ${_restart_ps}
 PSEOF
   )
-  _debug "Powershell script:${_ps1}"
+  # Do not log the generated script: it contains the PFX and its password.
 
   # ---- run over a single ssh connection ----------------------------------
   _ssh_opts="-o BatchMode=yes -p $_port"
