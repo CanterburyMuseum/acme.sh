@@ -20,6 +20,8 @@
 #   DEPLOY_WIN_RDP_SSH_OPTS    optional   extra ssh options, e.g.
 #   									  "-i /root/.ssh/win_id_ed25519 -o StrictHostKeyChecking=yes"
 #   DEPLOY_WIN_RDP_LISTENER    optional   RDP listener name, default RDP-Tcp
+#   DEPLOY_WIN_RDP_BROKER      optional   Connection Broker FQDN; update four RDS roles on the local broker (Server 2019+)
+#   DEPLOY_WIN_RDP_WEBCLIENT   optional   "1" to update an existing local RD Web Client 1.0.x (requires BROKER)
 #   DEPLOY_WIN_RDP_RESTART     optional   "1" to restart TermService after install.
 #   									  Active RDP sessions will drop!
 
@@ -48,11 +50,24 @@ windows_rdp_deploy() {
   _getdeployconf DEPLOY_WIN_RDP_SSH_OPTS
   _getdeployconf DEPLOY_WIN_RDP_LISTENER
   _getdeployconf DEPLOY_WIN_RDP_RESTART
+  _getdeployconf DEPLOY_WIN_RDP_BROKER
+  _getdeployconf DEPLOY_WIN_RDP_WEBCLIENT
 
   if [ -z "$DEPLOY_WIN_RDP_HOST" ]; then
     _err "DEPLOY_WIN_RDP_HOST must be set."
     return 1
   fi
+
+  if [ "$DEPLOY_WIN_RDP_WEBCLIENT" = "1" ] && [ -z "$DEPLOY_WIN_RDP_BROKER" ]; then
+    _err "DEPLOY_WIN_RDP_WEBCLIENT requires DEPLOY_WIN_RDP_BROKER."
+    return 1
+  fi
+  case "$DEPLOY_WIN_RDP_BROKER" in
+    *[!a-zA-Z0-9.-]*)
+      _err "DEPLOY_WIN_RDP_BROKER must be a DNS hostname."
+      return 1
+      ;;
+  esac
 
   _savedeployconf DEPLOY_WIN_RDP_HOST "$DEPLOY_WIN_RDP_HOST"
   [ -n "$DEPLOY_WIN_RDP_USER" ] && _savedeployconf DEPLOY_WIN_RDP_USER "$DEPLOY_WIN_RDP_USER"
@@ -60,6 +75,8 @@ windows_rdp_deploy() {
   [ -n "$DEPLOY_WIN_RDP_SSH_OPTS" ] && _savedeployconf DEPLOY_WIN_RDP_SSH_OPTS "$DEPLOY_WIN_RDP_SSH_OPTS"
   [ -n "$DEPLOY_WIN_RDP_LISTENER" ] && _savedeployconf DEPLOY_WIN_RDP_LISTENER "$DEPLOY_WIN_RDP_LISTENER"
   [ -n "$DEPLOY_WIN_RDP_RESTART" ] && _savedeployconf DEPLOY_WIN_RDP_RESTART "$DEPLOY_WIN_RDP_RESTART"
+  [ -n "$DEPLOY_WIN_RDP_BROKER" ] && _savedeployconf DEPLOY_WIN_RDP_BROKER "$DEPLOY_WIN_RDP_BROKER"
+  [ -n "$DEPLOY_WIN_RDP_WEBCLIENT" ] && _savedeployconf DEPLOY_WIN_RDP_WEBCLIENT "$DEPLOY_WIN_RDP_WEBCLIENT"
 
   _port="${DEPLOY_WIN_RDP_PORT:-22}"
   _listener="${DEPLOY_WIN_RDP_LISTENER:-RDP-Tcp}"
@@ -68,7 +85,10 @@ windows_rdp_deploy() {
   else
     _target="$DEPLOY_WIN_RDP_HOST"
   fi
-  _pfx_pass="acme"
+  if ! _pfx_pass="$(_openssl rand -hex 24)" || [ -z "$_pfx_pass" ]; then
+    _err "Failed to generate PFX password."
+    return 1
+  fi
 
   # ---- build thumbprint + PFX locally ------------------------------------
   _thumb="$(_fingerprint "$_ccert" 'sha1')"
@@ -95,12 +115,67 @@ windows_rdp_deploy() {
     _restart_ps='# New RdP connections will pick up the new cert automatically.'
   fi
 
+  _rds_preflight_ps=""
+  _rds_ps=""
+  _key_flags="MachineKeySet,PersistKeySet"
+  if [ -n "$DEPLOY_WIN_RDP_BROKER" ]; then
+    # RDS needs an exportable key for distribution; keep ordinary RDP imports unchanged.
+    _key_flags="$_key_flags,Exportable"
+    _rds_preflight_ps='Import-Module RemoteDesktop
+if (-not (Get-Command Set-RDCertificate).Parameters.ContainsKey("Thumbprint")) {
+    throw "RDS deployment by thumbprint requires Windows Server 2019 or later."
+}'
+    _rds_ps=$(
+      cat <<RDSPS
+foreach (\$role in @('RDGateway', 'RDWebAccess', 'RDRedirector', 'RDPublishing')) {
+    Set-RDCertificate -ConnectionBroker '${DEPLOY_WIN_RDP_BROKER}' -Role \$role -Thumbprint '${_thumb}' -Force
+    \$assigned = Get-RDCertificate -ConnectionBroker '${DEPLOY_WIN_RDP_BROKER}' -Role \$role
+    if (\$assigned.Thumbprint -ne '${_thumb}') { throw "RDS role \$role did not acquire the renewed certificate." }
+}
+RDSPS
+    )
+  fi
+
+  _webclient_preflight_ps=""
+  _webclient_ps=""
+  if [ "$DEPLOY_WIN_RDP_WEBCLIENT" = "1" ]; then
+    _webclient_preflight_ps='Import-Module RDWebClientManagement
+# Resolve the permanent broker certificate path from the installed module (1.0.x).
+# Import-RDWebClientBrokerCert accepts only a file path and writes RawData here.
+$oldWebCert = Get-RDWebClientBrokerCert
+if (-not $oldWebCert) { throw "RD Web Client must already be configured." }
+$brokerCertPath = & (Get-Module RDWebClientManagement) {
+    $ctx = GetModuleContext
+    if (-not (EnsureInitialized $ctx)) { throw "Unable to initialize RD Web Client." }
+    $ctx.BrokerCertPath
+}
+if (-not $brokerCertPath -or -not (Test-Path -LiteralPath $brokerCertPath -PathType Leaf)) {
+    throw "Unable to locate the existing RD Web Client broker certificate."
+}
+if (([System.Security.Cryptography.X509Certificates.X509Certificate2]::new($brokerCertPath)).Thumbprint -ne $oldWebCert.Thumbprint) {
+    throw "RD Web Client broker certificate path does not match the configured certificate."
+}'
+    _webclient_ps=$(
+      cat <<WEBPS
+\$cert = Get-Item ('Cert:\LocalMachine\My\' + '${_thumb}')
+[IO.File]::WriteAllBytes(\$brokerCertPath, \$cert.RawData)
+if ((Get-RDWebClientBrokerCert).Thumbprint -ne '${_thumb}') {
+    throw "RD Web Client did not acquire the renewed certificate."
+}
+Publish-RDWebClientPackage -Type Production -Latest
+WEBPS
+    )
+  fi
+
   # Escape every literal `$` with `\$` so the shell does not expand it.
   # Values substituted from shell: $_pfx_b64, $_pfx_pass, $_thumb, $_listener.
   _ps1=$(
     cat <<PSEOF
 
 \$ErrorActionPreference = 'Stop'
+
+${_rds_preflight_ps}
+${_webclient_preflight_ps}
 
 \$pfxBytes = [Convert]::FromBase64String('${_pfx_b64}')
 
@@ -119,7 +194,7 @@ windows_rdp_deploy() {
 # present in any case - the following command should get you out of trouble:
 # \$cert = Get-ChildItem -Path 'Cert:\LocalMachine\My\\${_thumb}' | Select-Object -First 1 | Remove-Item
 
-\$flags    = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'MachineKeySet,PersistKeySet'
+\$flags    = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'${_key_flags}'
 \$certs    = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
 \$certs.Import(\$pfxBytes, '${_pfx_pass}', \$flags)
 
@@ -129,15 +204,19 @@ windows_rdp_deploy() {
 \$store.Close()
 Write-Host "Installed certs into LocalMachine\\My"
 
+${_rds_ps}
+
 \$ts = Get-CimInstance -Namespace root/cimv2/terminalservices -ClassName Win32_TSGeneralSetting -Filter "TerminalName='${_listener}'"
 if (-not \$ts) { throw "Listener '${_listener}' not found." }
 Set-CimInstance -InputObject \$ts -Property @{SSLCertificateSHA1Hash="${_thumb}"}
 Write-Host "Listener ${_listener} now uses ${_thumb}"
 
+${_webclient_ps}
+
 ${_restart_ps}
 PSEOF
   )
-  _debug "Powershell script:${_ps1}"
+  # Do not log the generated script: it contains the PFX and its password.
 
   # ---- run over a single ssh connection ----------------------------------
   _ssh_opts="-o BatchMode=yes -p $_port"
