@@ -6,8 +6,8 @@
 # One ssh invocation does the whole job:
 #   * the PFX is built locally, base64'd, and embedded as a string literal
 #     inside a generated PowerShell script;
-#   * the script is piped to `powershell.exe -Command -` over ssh. No scp.
-#     Opt-in RDS deployment uses a temporary PFX on the Windows host.
+#   * the script is piped to `powershell.exe -Command -` over ssh. No scp,
+#     no temp files on the Windows host.
 #
 # First run:
 #   export DEPLOY_WIN_RDP_HOST=winserver.example.com
@@ -20,8 +20,8 @@
 #   DEPLOY_WIN_RDP_SSH_OPTS    optional   extra ssh options, e.g.
 #   									  "-i /root/.ssh/win_id_ed25519 -o StrictHostKeyChecking=yes"
 #   DEPLOY_WIN_RDP_LISTENER    optional   RDP listener name, default RDP-Tcp
-#   DEPLOY_WIN_RDP_BROKER      optional   Connection Broker FQDN; update all four certificates on a local RDS broker
-#   DEPLOY_WIN_RDP_WEBCLIENT   optional   "1" to update the local RD Web Client (requires BROKER; RD Web must be on this host)
+#   DEPLOY_WIN_RDP_BROKER      optional   Connection Broker FQDN; update four RDS roles on the local broker (Server 2019+)
+#   DEPLOY_WIN_RDP_WEBCLIENT   optional   "1" to update an existing local RD Web Client 1.0.x (requires BROKER)
 #   DEPLOY_WIN_RDP_RESTART     optional   "1" to restart TermService after install.
 #   									  Active RDP sessions will drop!
 
@@ -115,41 +115,54 @@ windows_rdp_deploy() {
     _restart_ps='# New RdP connections will pick up the new cert automatically.'
   fi
 
+  _rds_preflight_ps=""
   _rds_ps=""
+  _key_flags="MachineKeySet,PersistKeySet"
   if [ -n "$DEPLOY_WIN_RDP_BROKER" ]; then
+    # RDS needs an exportable key for distribution; keep ordinary RDP imports unchanged.
+    _key_flags="$_key_flags,Exportable"
+    _rds_preflight_ps='Import-Module RemoteDesktop
+if (-not (Get-Command Set-RDCertificate).Parameters.ContainsKey("Thumbprint")) {
+    throw "RDS deployment by thumbprint requires Windows Server 2019 or later."
+}'
     _rds_ps=$(
       cat <<RDSPS
-Import-Module RemoteDesktop
-\$pfxPath = Join-Path \$env:TEMP ("acme-rds-" + [Guid]::NewGuid().ToString() + ".pfx")
-try {
-    [IO.File]::WriteAllBytes(\$pfxPath, \$pfxBytes)
-    \$password = ConvertTo-SecureString '${_pfx_pass}' -AsPlainText -Force
-    foreach (\$role in @('RDGateway', 'RDWebAccess', 'RDRedirector', 'RDPublishing')) {
-        Set-RDCertificate -ConnectionBroker '${DEPLOY_WIN_RDP_BROKER}' -Role \$role -ImportPath \$pfxPath -Password \$password -Force
-        \$assigned = Get-RDCertificate -ConnectionBroker '${DEPLOY_WIN_RDP_BROKER}' -Role \$role
-        if (\$assigned.Thumbprint -ne '${_thumb}') { throw "RDS role \$role did not acquire the renewed certificate." }
-    }
-} finally {
-    if (Test-Path -LiteralPath \$pfxPath) { Remove-Item -LiteralPath \$pfxPath -Force }
+foreach (\$role in @('RDGateway', 'RDWebAccess', 'RDRedirector', 'RDPublishing')) {
+    Set-RDCertificate -ConnectionBroker '${DEPLOY_WIN_RDP_BROKER}' -Role \$role -Thumbprint '${_thumb}' -Force
+    \$assigned = Get-RDCertificate -ConnectionBroker '${DEPLOY_WIN_RDP_BROKER}' -Role \$role
+    if (\$assigned.Thumbprint -ne '${_thumb}') { throw "RDS role \$role did not acquire the renewed certificate." }
 }
 RDSPS
     )
   fi
 
+  _webclient_preflight_ps=""
   _webclient_ps=""
   if [ "$DEPLOY_WIN_RDP_WEBCLIENT" = "1" ]; then
+    _webclient_preflight_ps='Import-Module RDWebClientManagement
+# Resolve the permanent broker certificate path from the installed module (1.0.x).
+# Import-RDWebClientBrokerCert accepts only a file path and writes RawData here.
+$oldWebCert = Get-RDWebClientBrokerCert
+if (-not $oldWebCert) { throw "RD Web Client must already be configured." }
+$brokerCertPath = & (Get-Module RDWebClientManagement) {
+    $ctx = GetModuleContext
+    if (-not (EnsureInitialized $ctx)) { throw "Unable to initialize RD Web Client." }
+    $ctx.BrokerCertPath
+}
+if (-not $brokerCertPath -or -not (Test-Path -LiteralPath $brokerCertPath -PathType Leaf)) {
+    throw "Unable to locate the existing RD Web Client broker certificate."
+}
+if (([System.Security.Cryptography.X509Certificates.X509Certificate2]::new($brokerCertPath)).Thumbprint -ne $oldWebCert.Thumbprint) {
+    throw "RD Web Client broker certificate path does not match the configured certificate."
+}'
     _webclient_ps=$(
       cat <<WEBPS
-Import-Module RDWebClientManagement
-\$cerPath = Join-Path \$env:TEMP ("acme-rdweb-" + [Guid]::NewGuid().ToString() + ".cer")
-try {
-    \$cert = Get-Item ('Cert:\LocalMachine\My\' + '${_thumb}')
-    Export-Certificate -Cert \$cert -FilePath \$cerPath | Out-Null
-    Import-RDWebClientBrokerCert \$cerPath
-    Publish-RDWebClientPackage -Type Production -Latest
-} finally {
-    if (Test-Path -LiteralPath \$cerPath) { Remove-Item -LiteralPath \$cerPath -Force }
+\$cert = Get-Item ('Cert:\LocalMachine\My\' + '${_thumb}')
+[IO.File]::WriteAllBytes(\$brokerCertPath, \$cert.RawData)
+if ((Get-RDWebClientBrokerCert).Thumbprint -ne '${_thumb}') {
+    throw "RD Web Client did not acquire the renewed certificate."
 }
+Publish-RDWebClientPackage -Type Production -Latest
 WEBPS
     )
   fi
@@ -160,6 +173,9 @@ WEBPS
     cat <<PSEOF
 
 \$ErrorActionPreference = 'Stop'
+
+${_rds_preflight_ps}
+${_webclient_preflight_ps}
 
 \$pfxBytes = [Convert]::FromBase64String('${_pfx_b64}')
 
@@ -178,7 +194,7 @@ WEBPS
 # present in any case - the following command should get you out of trouble:
 # \$cert = Get-ChildItem -Path 'Cert:\LocalMachine\My\\${_thumb}' | Select-Object -First 1 | Remove-Item
 
-\$flags    = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'MachineKeySet,PersistKeySet'
+\$flags    = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]'${_key_flags}'
 \$certs    = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
 \$certs.Import(\$pfxBytes, '${_pfx_pass}', \$flags)
 
